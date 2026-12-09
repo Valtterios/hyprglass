@@ -2,8 +2,9 @@
 //
 // A shell (MacShell) tells the plugin where its glass is: rounded rectangles inside one of its layer surfaces, with the
 // look of each (refraction, blur, tint, rim ...):
-//     hyprctl liquidglass set <layer namespace> <monitor> x,y,w,h,radius,...;x,y,w,h,radius,...
+//     hyprctl liquidglass set <layer namespace> <monitor> 'x,y,w,h,radius,...|x,y,w,h,radius,...'
 //     hyprctl liquidglass clear <layer namespace> <monitor>
+//     hyprctl liquidglass reset                 (forget everything: the shell restarted)
 //     hyprctl liquidglass list
 // (coordinates are logical px inside the layer surface; the full field list is in parseGlass()).
 //
@@ -43,7 +44,7 @@ struct SGlass {
     float radius = 16, bezel = 14, thickness = 10, dispersion = 0.25;         // shape + refraction
     float blur = 12, tint = 0.18, saturation = 1.6, dark = 1;                 // backdrop
     float rim = 0.65, grain = 0, magnify = 0, rimTint = 0;                    // light
-    float ringW = 0, flatInner = 0;
+    float ringW = 0, flatInner = 0, opacity = 1;
 };
 static std::unordered_map<std::string, std::vector<SGlass>> g_glass;          // "<namespace>@<monitor>" → glass
 constexpr int                                               MAX_GLASS = 24;
@@ -53,9 +54,9 @@ static std::string key(const std::string& ns, const std::string& mon) {
 }
 
 static bool parseGlass(const std::string& s, SGlass& g) {
-    // x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner
+    // x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner,opacity
     float*             f[] = {&g.x,     &g.y,    &g.w,          &g.h,    &g.radius, &g.bezel, &g.thickness, &g.dispersion, &g.blur,
-                              &g.tint,  &g.saturation, &g.dark, &g.rim,  &g.grain,  &g.magnify, &g.rimTint, &g.ringW,   &g.flatInner};
+                              &g.tint,  &g.saturation, &g.dark, &g.rim,  &g.grain,  &g.magnify, &g.rimTint, &g.ringW,   &g.flatInner, &g.opacity};
     std::stringstream  ss(s);
     std::string        tok;
     size_t             i = 0;
@@ -64,7 +65,8 @@ static bool parseGlass(const std::string& s, SGlass& g) {
             *f[i++] = std::stof(tok);
         } catch (...) { return false; }
     }
-    return i >= 4 && g.w > 0 && g.h > 0;
+    g.opacity = std::clamp(g.opacity, 0.F, 1.F);
+    return i >= 4 && g.w > 0 && g.h > 0 && g.opacity > 0.F;
 }
 
 static PHLMONITOR monitorByName(const std::string& n) {
@@ -90,6 +92,12 @@ static IPC::Socket1::SResponse onCommand(const IPC::Socket1::SRequest& req) {
             out += std::format("{}: {} glass\n", k, v.size());
         return out.empty() ? std::string("no glass registered\n") : out;
     }
+    if (a[0] == "reset") {   // a shell (re)starting: forget everything it registered before
+        g_glass.clear();
+        for (const auto& m : State::monitorState()->monitors())
+            g_pHyprRenderer->damageMonitor(m);
+        return std::string("ok");
+    }
     if (a[0] == "debug" && a.size() >= 2) {
         g_dbg = std::atof(a[1].c_str());
         for (const auto& m : State::monitorState()->monitors())
@@ -104,26 +112,26 @@ static IPC::Socket1::SResponse onCommand(const IPC::Socket1::SRequest& req) {
     }
     if ((a[0] == "set" || a[0] == "clear") && a.size() >= 3) {
         const auto K = key(a[1], a[2]);
-        if (a[0] == "clear" || a.size() < 4)
+        if (a[0] == "clear")
             g_glass.erase(K);
+        else if (a.size() < 4)
+            g_glass[K] = {};   // the layer is the shell's, with no glass showing right now: keep its background unblurred
         else {
             std::vector<SGlass> v;
             std::stringstream   rs(a[3]);
-            for (std::string r; std::getline(rs, r, ';') && (int)v.size() < MAX_GLASS;) {
+            // glass separated by '|' (';' separates commands in a hyprctl batch)
+            for (std::string r; std::getline(rs, r, '|') && (int)v.size() < MAX_GLASS;) {
                 SGlass g;
                 if (parseGlass(r, g))
                     v.push_back(g);
             }
-            if (v.empty())
-                g_glass.erase(K);
-            else
-                g_glass[K] = std::move(v);
+            g_glass[K] = std::move(v);
         }
         if (const auto M = monitorByName(a[2]))
             g_pHyprRenderer->damageMonitor(M);
         return std::string("ok");
     }
-    return std::string("usage: liquidglass set <namespace> <monitor> x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner[;...] | clear <namespace> <monitor> | list\n");
+    return std::string("usage: liquidglass set <namespace> <monitor> x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner,opacity[|...] | clear <namespace> <monitor> | reset | list\n");
 }
 
 // glass of a mapped layer on monitor M, in that monitor's pixels (top-left origin)
@@ -203,7 +211,7 @@ uniform vec4  R[24];          // glass rect, monitor px (top-left origin)
 uniform vec4  P0[24];         // radius, bezel, thickness, dispersion   (px already scaled)
 uniform vec4  P1[24];         // blur, tint, saturation, dark
 uniform vec4  P2[24];         // rim, grain, magnify, rimTint
-uniform vec4  P3[24];         // ringW, flatInner
+uniform vec4  P3[24];         // ringW, flatInner, opacity
 out vec4 fragColor;
 
 const int   TAPS   = 16;
@@ -257,7 +265,7 @@ void main() {
     float bezel = P0[k].y, thickness = P0[k].z, dispersion = P0[k].w;
     float blurPx = P1[k].x, tintMix = P1[k].y, saturation = P1[k].z, dark = P1[k].w;
     float rim = P2[k].x, grain = P2[k].y, magnify = P2[k].z, rimTint = P2[k].w;
-    float ringW = P3[k].x, flatInner = P3[k].y;
+    float ringW = P3[k].x, flatInner = P3[k].y, opacity = P3[k].z;
     float cov = clamp(0.5 - sd, 0.0, 1.0);
 
     float t  = max(-sd, 0.0);
@@ -312,7 +320,7 @@ void main() {
     col += gn * grain;
     col = clamp(col, 0.0, 1.0);
 
-    fragColor = vec4(mix(base, col, cov), 1.0);
+    fragColor = vec4(mix(base, col, cov * opacity), 1.0);
 }
 )";
 
@@ -407,27 +415,32 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     const CBox  SURF  = *c.patternBox;   // the layer, monitor px
     const float S     = M->m_scale;
 
-    // blur everything the glass can read, not only the damaged part
-    CRegion need = damage.copy();
-    for (const auto& g : glass) {
-        const float r = reach(g) * S;
-        need.add(CBox{SURF.x + g.x * S - r, SURF.y + g.y * S - r, g.w * S + 2 * r, g.h * S + 2 * r});
-    }
-    need.intersect(CBox{{}, M->m_transformedSize});
-    const auto BLURRED = orig(self, ctx, 1.F, need, c);
-    if (!BLURRED || !BLURRED->getTexture())
-        return BLURRED;
-
     const auto SHARPFB = !ctx.m_backdropCaptures.empty() && ctx.m_backdropCaptures.back().framebuffer ? ctx.m_backdropCaptures.back().framebuffer : ctx.m_data.currentFB;
     if (!SHARPFB || !SHARPFB->getTexture())
-        return BLURRED;
+        return orig(self, ctx, strength, damage, c);
+
+    // blur everything the glass can read, not only the damaged part. A layer of the shell with no glass showing needs no blur
+    // at all: its background is only passed through.
+    CRegion                  need = damage.copy();
+    SP<Render::IFramebuffer> BLURRED;
+    if (!glass.empty()) {
+        for (const auto& g : glass) {
+            const float r = reach(g) * S;
+            need.add(CBox{SURF.x + g.x * S - r, SURF.y + g.y * S - r, g.w * S + 2 * r, g.h * S + 2 * r});
+        }
+        need.intersect(CBox{{}, M->m_transformedSize});
+        BLURRED = orig(self, ctx, 1.F, need, c);
+        if (!BLURRED || !BLURRED->getTexture())
+            return BLURRED;
+    }
+    const auto REF = BLURRED ? BLURRED : SHARPFB;
 
     auto& OUT = g_out[M->m_name];
     if (!OUT)
         OUT = makeShared<Render::GL::CGLFramebuffer>("liquidglass");
-    if (!OUT->isAllocated() || OUT->m_size != BLURRED->m_size || OUT->m_drmFormat != BLURRED->m_drmFormat)
-        OUT->alloc(BLURRED->m_size.x, BLURRED->m_size.y, BLURRED->m_drmFormat);
-    OUT->setImageDescription(BLURRED->imageDescription());
+    if (!OUT->isAllocated() || OUT->m_size != REF->m_size || OUT->m_drmFormat != REF->m_drmFormat)
+        OUT->alloc(REF->m_size.x, REF->m_size.y, REF->m_drmFormat);
+    OUT->setImageDescription(REF->imageDescription());
 
     // uniforms
     const int          N = std::min<int>(glass.size(), MAX_GLASS);
@@ -438,7 +451,7 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
         float       p0[4] = {g.radius * S, g.bezel * S, g.thickness * S, g.dispersion};
         float       p1[4] = {g.blur * S, g.tint, g.saturation, g.dark};
         float       p2[4] = {g.rim, g.grain, g.magnify, g.rimTint};
-        float       p3[4] = {g.ringW * S, g.flatInner, 0, 0};
+        float       p3[4] = {g.ringW * S, g.flatInner, g.opacity, 0};
         std::copy(r, r + 4, &R[4 * i]);
         std::copy(p0, p0 + 4, &P0[4 * i]);
         std::copy(p1, p1 + 4, &P1[4 * i]);
@@ -470,11 +483,14 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glViewport(0, 0, OUT->m_size.x, OUT->m_size.y);
     glDisable(GL_BLEND);
     glDisable(GL_STENCIL_TEST);
-    // only the layer's own box is ever read back by Hyprland
+    // only the part of the layer's box that Hyprland will draw this frame is ever read back
     glEnable(GL_SCISSOR_TEST);
     {
-        const int sx = std::floor(SURF.x), sw = std::ceil(SURF.w) + 1, sh = std::ceil(SURF.h) + 1;
-        const int sy = g_flip > 0.5F ? (int)OUT->m_size.y - (int)std::floor(SURF.y) - sh : (int)std::floor(SURF.y);
+        CBox sc = need.getExtents().intersection(SURF);
+        if (sc.empty())
+            sc = SURF;
+        const int sx = std::floor(sc.x), sw = std::ceil(sc.w) + 2, sh = std::ceil(sc.h) + 2;
+        const int sy = g_flip > 0.5F ? (int)OUT->m_size.y - (int)std::floor(sc.y) - sh : (int)std::floor(sc.y);
         glScissor(sx, sy, sw, sh);
     }
     glUseProgram(g_gl.prog);
@@ -482,7 +498,7 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, SHARPFB->getTexture()->m_texID);
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, BLURRED->getTexture()->m_texID);
+    glBindTexture(GL_TEXTURE_2D, REF->getTexture()->m_texID);
     glUniform1i(g_gl.uSharp, 0);
     glUniform1i(g_gl.uBlur, 1);
     glUniform2f(g_gl.uFb, OUT->m_size.x, OUT->m_size.y);
