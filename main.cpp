@@ -201,7 +201,7 @@ void main() {
 static const char* FRAG = R"(#version 300 es
 precision highp float;
 uniform sampler2D sharpTex;   // the frame as drawn so far
-uniform sampler2D blurTex;    // the same, blurred by Hyprland
+uniform sampler2D blurTex;    // the same, copied with a mip chain: the blur reads a level that fits its radius
 uniform vec2  fbSize;
 uniform float flipY;          // 1: framebuffer row 0 is the bottom of the monitor (not the case in Hyprland 0.57)
 uniform float scale;
@@ -219,7 +219,7 @@ const float GOLDEN = 2.39996323;
 
 vec2 uvOf(vec2 m) { return vec2(m.x, flipY > 0.5 ? fbSize.y - m.y : m.y) / fbSize; }
 vec3 sharpAt(vec2 m) { return texture(sharpTex, clamp(uvOf(m), vec2(0.0), vec2(1.0))).rgb; }
-vec3 blurAt(vec2 m)  { return texture(blurTex,  clamp(uvOf(m), vec2(0.0), vec2(1.0))).rgb; }
+vec3 blurAt(vec2 m, float lod) { return textureLod(blurTex, clamp(uvOf(m), vec2(0.0), vec2(1.0)), lod).rgb; }
 float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
 float roundBox(vec2 q, vec2 hs, float r) { vec2 d = abs(q) - (hs - r); return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r; }
@@ -229,6 +229,8 @@ vec3 backdrop(vec2 m, vec2 disp, float disperse, float rad) {
         return vec3(sharpAt(m + disp * (1.0 + disperse)).r, sharpAt(m + disp).g, sharpAt(m + disp * (1.0 - disperse)).b);
     }
     float R_  = rad * 1.5;
+    // taps sit ~0.44 R_ apart: read a mip level about that wide, so the disk has no gaps and stays smooth
+    float lod = log2(max(R_ * 0.40, 1.0));
     float rot = ign(gl_FragCoord.xy) * 6.2831853;
     vec3  acc = vec3(0.0);
     float ws  = 0.0;
@@ -238,7 +240,7 @@ vec3 backdrop(vec2 m, vec2 disp, float disperse, float rad) {
         float a  = fi * GOLDEN + rot;
         float w  = exp(-2.2 * r * r);
         vec2  o  = vec2(cos(a), sin(a)) * r * R_;
-        acc += vec3(blurAt(m + o + disp * (1.0 + disperse)).r, blurAt(m + o + disp).g, blurAt(m + o + disp * (1.0 - disperse)).b) * w;
+        acc += vec3(blurAt(m + o + disp * (1.0 + disperse), lod).r, blurAt(m + o + disp, lod).g, blurAt(m + o + disp * (1.0 - disperse), lod).b) * w;
         ws  += w;
     }
     return acc / ws;
@@ -388,6 +390,61 @@ static bool ensureGL() {
 
 static std::unordered_map<std::string, SP<Render::GL::CGLFramebuffer>> g_out;   // per monitor
 
+// The backdrop the blur reads: a copy of the frame with a mip chain, per monitor. Each glass blurs by its own radius from
+// it (Hyprland's own blur is one global size for everything, far stronger than a glass wants: it made the glass matte).
+struct SMip {
+    GLuint tex = 0, fbo = 0, readFbo = 0;
+    int    w = 0, h = 0;
+};
+static std::unordered_map<std::string, SMip> g_mip;
+
+static bool fillMip(SMip& mp, GLuint srcTex, int w, int h, const CBox& area) {
+    if (!mp.tex || mp.w != w || mp.h != h) {
+        if (mp.tex)
+            glDeleteTextures(1, &mp.tex);
+        if (!mp.fbo)
+            glGenFramebuffers(1, &mp.fbo);
+        if (!mp.readFbo)
+            glGenFramebuffers(1, &mp.readFbo);
+        int levels = 1;
+        for (int m = std::max(w, h); m > 1; m >>= 1)
+            levels++;
+        levels = std::min(levels, 8);
+        glGenTextures(1, &mp.tex);
+        glBindTexture(GL_TEXTURE_2D, mp.tex);
+        glTexStorage2D(GL_TEXTURE_2D, levels, GL_RGBA16F, w, h);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mp.fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mp.tex, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteTextures(1, &mp.tex);
+            mp.tex = 0;
+            return false;
+        }
+        mp.w = w;
+        mp.h = h;
+        // the first fill copies everything
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, mp.readFbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcTex, 0);
+        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, mp.readFbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcTex, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mp.fbo);
+    const int x0 = std::clamp((int)std::floor(area.x), 0, w), y0 = std::clamp((int)std::floor(area.y), 0, h);
+    const int x1 = std::clamp((int)std::ceil(area.x + area.w), 0, w), y1 = std::clamp((int)std::ceil(area.y + area.h), 0, h);
+    if (x1 > x0 && y1 > y0)
+        glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glBindTexture(GL_TEXTURE_2D, mp.tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    return true;
+}
+
 // ── hook 2: the blurred background of a glass layer becomes the glass ────────────────────────────────────────────────────
 static CFunctionHook* g_hkBlur = nullptr;
 using FnBlur = SP<Render::IFramebuffer> (*)(Render::IHyprRenderer*, Render::CRenderContext&, float, const CRegion&, const Render::SBlurContext&);
@@ -422,18 +479,14 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     // blur everything the glass can read, not only the damaged part. A layer of the shell with no glass showing needs no blur
     // at all: its background is only passed through.
     CRegion                  need = damage.copy();
-    SP<Render::IFramebuffer> BLURRED;
     if (!glass.empty()) {
         for (const auto& g : glass) {
             const float r = reach(g) * S;
             need.add(CBox{SURF.x + g.x * S - r, SURF.y + g.y * S - r, g.w * S + 2 * r, g.h * S + 2 * r});
         }
         need.intersect(CBox{{}, M->m_transformedSize});
-        BLURRED = orig(self, ctx, 1.F, need, c);
-        if (!BLURRED || !BLURRED->getTexture())
-            return BLURRED;
     }
-    const auto REF = BLURRED ? BLURRED : SHARPFB;
+    const auto REF = SHARPFB;
 
     auto& OUT = g_out[M->m_name];
     if (!OUT)
@@ -479,6 +532,13 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glActiveTexture(GL_TEXTURE1);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
 
+    GLuint blurSrc = SHARPFB->getTexture()->m_texID;
+    if (!glass.empty()) {
+        auto& mp = g_mip[M->m_name];
+        if (fillMip(mp, SHARPFB->getTexture()->m_texID, (int)SHARPFB->m_size.x, (int)SHARPFB->m_size.y, need.getExtents()))
+            blurSrc = mp.tex;
+    }
+
     glBindFramebuffer(GL_FRAMEBUFFER, OUT->getFBID());
     glViewport(0, 0, OUT->m_size.x, OUT->m_size.y);
     glDisable(GL_BLEND);
@@ -498,7 +558,7 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, SHARPFB->getTexture()->m_texID);
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, REF->getTexture()->m_texID);
+    glBindTexture(GL_TEXTURE_2D, blurSrc);
     glUniform1i(g_gl.uSharp, 0);
     glUniform1i(g_gl.uBlur, 1);
     glUniform2f(g_gl.uFb, OUT->m_size.x, OUT->m_size.y);
