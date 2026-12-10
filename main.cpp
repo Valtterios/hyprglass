@@ -198,11 +198,11 @@ void main() {
 
 // The glass. One pass over the layer's box; each pixel finds the pane it belongs to (nearest rounded rectangle) and models it
 // as a slab of glass whose edge rounds off like a quarter circle:
-//   shape    rounded-rectangle distance → inward depth t → height of the rounded edge h(t) and its surface normal
+//   shape    rounded-rectangle distance → inward depth t → superellipse edge height h(t) (flat top, steep rim) → normal
 //   optics   per-channel Snell refraction through that normal (three indices of refraction: dispersion), optional lens
 //            magnification toward the centre, then a smooth blur read from the frame's mip chain (cubic B-spline taps)
 //   material vibrance, tint toward the pane's base colour (stronger over bright backdrops so text stays readable)
-//   light    two-light Blinn-Phong highlights on the rounded edge, Fresnel edge reflection, inner hairline, border ring
+//   light    crisp rim hairline + glow lit from the top left (and weaker from the opposite side), Fresnel at the rim, ring
 //   finish   grain + dither, anti-aliased coverage, pane opacity
 static const char* FRAG = R"(#version 300 es
 precision highp float;
@@ -306,13 +306,16 @@ void main() {
     vec2  g  = edgeDir(p, hs, radius);
     float u  = clamp(t / bezel, 0.0, 1.0);          // 0 at the rim, 1 where the top turns flat
     float v  = 1.0 - u;
-    float h  = sqrt(max(1.0 - v * v, 0.0));          // quarter-circle profile
-    float sl = min(v / max(h, 0.08), 8.0);          // its slope
+    // superellipse edge (exponent 3): the top stays flat almost to the rim and the glass then drops off steeply, so all the
+    // bending happens in a narrow band at the edge, the way liquid glass looks, instead of a lens-like dome
+    float v3 = v * v * v;
+    float h  = pow(max(1.0 - v3, 0.0), 1.0 / 3.0);
+    float sl = min(v * v / max(pow(max(1.0 - v3, 1e-4), 2.0 / 3.0), 1e-3), 7.0);
     vec3  n  = normalize(vec3(g * sl, 1.0));
 
     // ── optics ──
     vec2  q  = c + p * (1.0 - magnify);              // lens: the flat top magnifies toward the centre
-    float depth = thickness * (0.3 + 0.7 * h);       // the glass thins toward the rim: less shift there, no smearing
+    float depth = thickness;
     vec2  sG = refractShift(n, IOR, depth);
     vec3  col;
     if (disp * depth * sl < 0.15) {
@@ -335,21 +338,20 @@ void main() {
     col += (1.0 - dark) * 0.025;                     // light glass is a touch milky
 
     // ── light ──
-    vec3  L1   = normalize(vec3(-0.45, -0.80, 0.55));  // key light, top left
-    vec3  L2   = normalize(vec3(0.50, 0.75, 0.60));    // fill light, bottom right
-    vec3  V    = vec3(0.0, 0.0, 1.0);
-    float flat1 = pow(normalize(L1 + V).z, 28.0), flat2 = pow(normalize(L2 + V).z, 28.0);
-    float spec = max(pow(max(dot(n, normalize(L1 + V)), 0.0), 28.0) - flat1, 0.0)
-               + 0.45 * max(pow(max(dot(n, normalize(L2 + V)), 0.0), 28.0) - flat2, 0.0);
-    float fres = pow(1.0 - n.z, 4.0);
+    // A crisp lit rim, not a lit dome: a hairline just inside the edge plus a short glow, brightest where the edge faces the
+    // key light (top left) and again, weaker, on the opposite edge, the way light runs around a liquid-glass pane.
+    vec2  key  = normalize(vec2(-0.5, -0.85));
+    float f    = dot(g, key);
+    float lit  = 0.22 + 0.78 * pow(max(f, 0.0), 1.4) + 0.5 * pow(max(-f, 0.0), 2.0);
     vec3  hiC  = mix(vec3(1.0), clamp(backdrop(q, blurR + 6.0) * 1.6 + 0.15, 0.0, 1.0), rimTint);
-    float face = dot(g, normalize(-L1.xy)) * 0.5 + 0.5;
-    float hair = exp(-t / (0.9 * scale)) * (0.25 + 0.75 * face);
-    col  = mix(col, hiC, clamp(fres * 0.55 * rim, 0.0, 1.0));
-    col += hiC * (spec * 1.6 + hair * 0.45) * rim;
-    col *= 1.0 - (1.0 - flatInner) * 0.10 * (1.0 - h);   // the rounded edge is a little darker than the flat top
+    float hair = exp(-t / (1.0 * scale));
+    float glow = exp(-t / (4.5 * scale)) * 0.12;
+    float fres = pow(1.0 - n.z, 3.0) * 0.30;          // only where the edge actually drops off
+    col  = mix(col, hiC, clamp(fres * rim, 0.0, 1.0));
+    col += hiC * (hair * 0.85 + glow) * lit * rim;
+    col *= 1.0 - (1.0 - flatInner) * 0.08 * (1.0 - h);
     if (ringW > 0.0)
-        col = mix(col, hiC, (1.0 - smoothstep(ringW, ringW + scale, t)) * (0.45 + 0.4 * face));
+        col = mix(col, hiC, (1.0 - smoothstep(ringW, ringW + scale, t)) * (0.45 + 0.4 * clamp(f * 0.5 + 0.5, 0.0, 1.0)));
 
     // ── finish ──
     float nz = hash(gl_FragCoord.xy) + hash(gl_FragCoord.xy + 31.7) - 1.0;
