@@ -47,6 +47,7 @@ struct SGlass {
     float ringW = 0, flatInner = 0, opacity = 1;
 };
 static std::unordered_map<std::string, std::vector<SGlass>> g_glass;          // "<namespace>@<monitor>" → glass
+static std::unordered_map<std::string, SP<Render::GL::CGLFramebuffer>> g_out;   // output per glass layer (same keys)
 constexpr int                                               MAX_GLASS = 24;
 
 static std::string key(const std::string& ns, const std::string& mon) {
@@ -112,8 +113,10 @@ static IPC::Socket1::SResponse onCommand(const IPC::Socket1::SRequest& req) {
     }
     if ((a[0] == "set" || a[0] == "clear") && a.size() >= 3) {
         const auto K = key(a[1], a[2]);
-        if (a[0] == "clear")
+        if (a[0] == "clear") {
             g_glass.erase(K);
+            g_out.erase(K);   // its output buffer is a monitor-sized texture: give it back
+        }
         else if (a.size() < 4)
             g_glass[K] = {};   // the layer is the shell's, with no glass showing right now: keep its background unblurred
         else {
@@ -326,6 +329,10 @@ void main() {
         col = vec3(backdrop(q + sR, blurR).r, backdrop(q + sG, blurR).g, backdrop(q + sB, blurR).b);
     }
 
+    // lensing concentrates light: where the rim drops off steeply it gathers a wider strip of the backdrop into a narrow
+    // band, which is why a liquid-glass edge glows rather than just distorting
+    col *= 1.0 + 0.22 * smoothstep(0.12, 1.0, sl / 7.0) * step(0.5, thickness);
+
     // ── material ──
     float l      = dot(col, LUMA);
     float chroma = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
@@ -424,7 +431,6 @@ static bool ensureGL() {
     return true;
 }
 
-static std::unordered_map<std::string, SP<Render::GL::CGLFramebuffer>> g_out;   // per monitor
 
 // The backdrop the blur reads: a copy of the frame with a mip chain, per monitor. Each glass blurs by its own radius from
 // it (Hyprland's own blur is one global size for everything, far stronger than a glass wants: it made the glass matte).
@@ -525,11 +531,15 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     }
     const auto REF = SHARPFB;
 
-    auto& OUT = g_out[M->m_name];
+    // one output per layer (not per monitor): two glass layers on a monitor never share pixels
+    auto& OUT   = g_out[it->first];
+    bool  fresh = false;
     if (!OUT)
         OUT = makeShared<Render::GL::CGLFramebuffer>("hyprglass");
-    if (!OUT->isAllocated() || OUT->m_size != REF->m_size || OUT->m_drmFormat != REF->m_drmFormat)
+    if (!OUT->isAllocated() || OUT->m_size != REF->m_size || OUT->m_drmFormat != REF->m_drmFormat) {
         OUT->alloc(REF->m_size.x, REF->m_size.y, REF->m_drmFormat);
+        fresh = true;   // its contents are undefined: fill the layer's whole box this time
+    }
     OUT->setImageDescription(REF->imageDescription());
 
     // uniforms
@@ -569,6 +579,9 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glActiveTexture(GL_TEXTURE1);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
 
+    // Hyprland's scissor may still be on (clipped to some damage): it would clip our copies and leave the rest of the
+    // backdrop copy undefined (black patches in the glass). Off for the copies; the draw sets its own below.
+    glDisable(GL_SCISSOR_TEST);
     GLuint blurSrc = SHARPFB->getTexture()->m_texID;
     int    maxLod  = 0;
     if (!glass.empty()) {
@@ -586,7 +599,7 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     // only the part of the layer's box that Hyprland will draw this frame is ever read back
     glEnable(GL_SCISSOR_TEST);
     {
-        CBox sc = need.getExtents().intersection(SURF);
+        CBox sc = fresh ? SURF : need.getExtents().intersection(SURF);
         if (sc.empty())
             sc = SURF;
         const int sx = std::floor(sc.x), sw = std::ceil(sc.w) + 2, sh = std::ceil(sc.h) + 2;
