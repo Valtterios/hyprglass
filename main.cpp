@@ -625,7 +625,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         HyprlandAPI::addNotification(PHANDLE, "[liquidglass] could not hook the renderer: no glass", CHyprColor{1.0, 0.6, 0.2, 1.0}, 8000);
 
     g_cmd = HyprlandAPI::registerHyprCtlCommand(PHANDLE, IPC::Socket1::SCommand{.name = "liquidglass", .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = onCommand});
-    return {"liquidglass", "macOS-style Liquid Glass behind shell surfaces, drawn by Hyprland", "AuraPC", "0.1"};
+    return {"liquidglass", "macOS-style Liquid Glass behind shell surfaces, drawn by Hyprland", "Valtterios", "0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
