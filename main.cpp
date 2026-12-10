@@ -1,6 +1,6 @@
 // hyprglass: macOS-style Liquid Glass drawn by Hyprland itself.
 //
-// A shell (MacShell) tells the plugin where its glass is: rounded rectangles inside one of its layer surfaces, with the
+// A shell (made for MacShell, any layer-shell client works) tells the plugin where its glass is: rounded rectangles inside one of its layer surfaces, with the
 // look of each (refraction, blur, tint, rim ...):
 //     hyprctl hyprglass set <layer namespace> <monitor> 'x,y,w,h,radius,...|x,y,w,h,radius,...'
 //     hyprctl hyprglass clear <layer namespace> <monitor>
@@ -196,54 +196,85 @@ void main() {
 }
 )";
 
-// The glass itself: the same model as MacShell's liquidglass.frag (rounded-rect SDF → squircle bezel normal → Snell
-// refraction of the backdrop, dispersion, vibrancy / tint, specular rim, meniscus, border ring, grain), on Hyprland's frame.
+// The glass. One pass over the layer's box; each pixel finds the pane it belongs to (nearest rounded rectangle) and models it
+// as a slab of glass whose edge rounds off like a quarter circle:
+//   shape    rounded-rectangle distance → inward depth t → height of the rounded edge h(t) and its surface normal
+//   optics   per-channel Snell refraction through that normal (three indices of refraction: dispersion), optional lens
+//            magnification toward the centre, then a smooth blur read from the frame's mip chain (cubic B-spline taps)
+//   material vibrance, tint toward the pane's base colour (stronger over bright backdrops so text stays readable)
+//   light    two-light Blinn-Phong highlights on the rounded edge, Fresnel edge reflection, inner hairline, border ring
+//   finish   grain + dither, anti-aliased coverage, pane opacity
 static const char* FRAG = R"(#version 300 es
 precision highp float;
 uniform sampler2D sharpTex;   // the frame as drawn so far
-uniform sampler2D blurTex;    // the same, copied with a mip chain: the blur reads a level that fits its radius
+uniform sampler2D blurTex;    // a copy of it with a mip chain
+uniform float maxLod;         // last mip level of blurTex (0: no chain, sharp only)
 uniform vec2  fbSize;
-uniform float flipY;          // 1: framebuffer row 0 is the bottom of the monitor (not the case in Hyprland 0.57)
+uniform float flipY;          // 1: framebuffer row 0 is the bottom of the monitor
 uniform float scale;
 uniform float dbg;
 uniform int   count;
-uniform vec4  R[24];          // glass rect, monitor px (top-left origin)
-uniform vec4  P0[24];         // radius, bezel, thickness, dispersion   (px already scaled)
+uniform vec4  R[24];          // pane rect, monitor px (top-left origin)
+uniform vec4  P0[24];         // radius, bezel, thickness, dispersion   (lengths in monitor px)
 uniform vec4  P1[24];         // blur, tint, saturation, dark
 uniform vec4  P2[24];         // rim, grain, magnify, rimTint
 uniform vec4  P3[24];         // ringW, flatInner, opacity
 out vec4 fragColor;
 
-const int   TAPS   = 16;
-const float GOLDEN = 2.39996323;
+const vec3  LUMA = vec3(0.2126, 0.7152, 0.0722);
+const float IOR  = 1.52;      // crown glass
 
 vec2 uvOf(vec2 m) { return vec2(m.x, flipY > 0.5 ? fbSize.y - m.y : m.y) / fbSize; }
-vec3 sharpAt(vec2 m) { return texture(sharpTex, clamp(uvOf(m), vec2(0.0), vec2(1.0))).rgb; }
-vec3 blurAt(vec2 m, float lod) { return textureLod(blurTex, clamp(uvOf(m), vec2(0.0), vec2(1.0)), lod).rgb; }
-float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
-float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
-float roundBox(vec2 q, vec2 hs, float r) { vec2 d = abs(q) - (hs - r); return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r; }
 
-vec3 backdrop(vec2 m, vec2 disp, float disperse, float rad) {
-    if (rad < 0.5) {
-        return vec3(sharpAt(m + disp * (1.0 + disperse)).r, sharpAt(m + disp).g, sharpAt(m + disp * (1.0 - disperse)).b);
-    }
-    float R_  = rad * 1.5;
-    // taps sit ~0.44 R_ apart: read a mip level about that wide, so the disk has no gaps and stays smooth
-    float lod = log2(max(R_ * 0.40, 1.0));
-    float rot = ign(gl_FragCoord.xy) * 6.2831853;
-    vec3  acc = vec3(0.0);
-    float ws  = 0.0;
-    for (int i = 0; i < TAPS; ++i) {
-        float fi = float(i) + 0.5;
-        float r  = sqrt(fi / float(TAPS));
-        float a  = fi * GOLDEN + rot;
-        float w  = exp(-2.2 * r * r);
-        vec2  o  = vec2(cos(a), sin(a)) * r * R_;
-        acc += vec3(blurAt(m + o + disp * (1.0 + disperse), lod).r, blurAt(m + o + disp, lod).g, blurAt(m + o + disp * (1.0 - disperse), lod).b) * w;
-        ws  += w;
-    }
-    return acc / ws;
+vec3 sharp(vec2 m) { return texture(sharpTex, clamp(uvOf(m), vec2(0.0), vec2(1.0))).rgb; }
+
+// one mip level read through a cubic B-spline (4 bilinear taps): smooth, no box-filter blockiness
+vec3 level(vec2 m, float lv) {
+    vec2 ts = vec2(textureSize(blurTex, int(lv)));
+    vec2 st = clamp(uvOf(m), vec2(0.0), vec2(1.0)) * ts - 0.5;
+    vec2 i  = floor(st);
+    vec2 f  = st - i;
+    vec2 f2 = f * f, f3 = f2 * f;
+    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    vec2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    vec2 w3 = f3 / 6.0;
+    vec2 a  = w0 + w1, b = w2 + w3;
+    vec2 p0 = (i - 0.5 + w1 / a) / ts;
+    vec2 p1 = (i + 1.5 + w3 / b) / ts;
+    return a.y * (a.x * textureLod(blurTex, p0, lv).rgb + b.x * textureLod(blurTex, vec2(p1.x, p0.y), lv).rgb)
+         + b.y * (a.x * textureLod(blurTex, vec2(p0.x, p1.y), lv).rgb + b.x * textureLod(blurTex, p1, lv).rgb);
+}
+
+// the backdrop at m, blurred to about `r` px (sigma ~ 0.6 r), blending two levels for in-between radii
+vec3 backdrop(vec2 m, float r) {
+    if (r < 0.75 || maxLod < 0.5)
+        return sharp(m);
+    float L  = clamp(log2(r * 0.92), 0.0, maxLod);
+    float l0 = floor(L);
+    float l1 = min(l0 + 1.0, maxLod);
+    vec3  c0 = level(m, l0);
+    return (L - l0) > 0.01 ? mix(c0, level(m, l1), L - l0) : c0;
+}
+
+float hash(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
+
+float roundRect(vec2 p, vec2 hs, float r) {
+    vec2 d = abs(p) - hs + r;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+
+// outward direction of the nearest edge
+vec2 edgeDir(vec2 p, vec2 hs, float r) {
+    vec2 d = abs(p) - hs + r;
+    vec2 s = sign(p + 1e-6);
+    if (d.x > 0.0 && d.y > 0.0) return normalize(d) * s;
+    return d.x > d.y ? vec2(s.x, 0.0) : vec2(0.0, s.y);
+}
+
+vec2 refractShift(vec3 n, float ior, float depth) {
+    vec3 rd = refract(vec3(0.0, 0.0, -1.0), n, 1.0 / ior);
+    return rd.xy / max(-rd.z, 0.25) * depth;
 }
 
 void main() {
@@ -254,81 +285,83 @@ void main() {
     for (int i = 0; i < 24; ++i) {
         if (i >= count) break;
         vec2  hs = R[i].zw * 0.5;
-        float s  = roundBox(m - R[i].xy - hs, hs, min(P0[i].x, min(hs.x, hs.y)));
+        float s  = roundRect(m - R[i].xy - hs, hs, min(P0[i].x, min(hs.x, hs.y)));
         if (s < sd) { sd = s; k = i; }
     }
-    vec3 base = sharpAt(m);
+    vec3 under = sharp(m);
     if (dbg > 0.5) { fragColor = vec4(k >= 0 && sd < 1.0 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0), 1.0); return; }
-    if (k < 0 || sd > 1.0) { fragColor = vec4(base, 1.0); return; }
+    if (k < 0 || sd > 1.0) { fragColor = vec4(under, 1.0); return; }
 
-    vec2  hs = R[k].zw * 0.5;
-    vec2  q  = m - R[k].xy - hs;
-    float r  = min(P0[k].x, min(hs.x, hs.y));
-    float bezel = P0[k].y, thickness = P0[k].z, dispersion = P0[k].w;
-    float blurPx = P1[k].x, tintMix = P1[k].y, saturation = P1[k].z, dark = P1[k].w;
-    float rim = P2[k].x, grain = P2[k].y, magnify = P2[k].z, rimTint = P2[k].w;
-    float ringW = P3[k].x, flatInner = P3[k].y, opacity = P3[k].z;
-    float cov = clamp(0.5 - sd, 0.0, 1.0);
+    vec2  hs      = R[k].zw * 0.5;
+    vec2  c       = R[k].xy + hs;
+    vec2  p       = m - c;
+    float radius  = min(P0[k].x, min(hs.x, hs.y));
+    float bezel   = max(P0[k].y, 1.0), thickness = P0[k].z, disp = P0[k].w;
+    float blurR   = P1[k].x, tintAmt = P1[k].y, sat = P1[k].z, dark = P1[k].w;
+    float rim     = P2[k].x, grain = P2[k].y, magnify = P2[k].z, rimTint = P2[k].w;
+    float ringW   = P3[k].x, flatInner = clamp(P3[k].y, 0.0, 1.0), opacity = P3[k].z;
 
+    // ── shape: depth inside the pane, height of the rounded edge, surface normal ──
     float t  = max(-sd, 0.0);
-    vec2  d2 = abs(q) - (hs - r);
-    vec2  sg = vec2(q.x >= 0.0 ? 1.0 : -1.0, q.y >= 0.0 ? 1.0 : -1.0);
-    vec2  mm = max(d2, 0.0);
-    vec2  g  = (length(mm) > 1e-4) ? normalize(mm) * sg : ((d2.x > d2.y) ? vec2(sg.x, 0.0) : vec2(0.0, sg.y));
+    vec2  g  = edgeDir(p, hs, radius);
+    float u  = clamp(t / bezel, 0.0, 1.0);          // 0 at the rim, 1 where the top turns flat
+    float v  = 1.0 - u;
+    float h  = sqrt(max(1.0 - v * v, 0.0));          // quarter-circle profile
+    float sl = min(v / max(h, 0.08), 8.0);          // its slope
+    vec3  n  = normalize(vec3(g * sl, 1.0));
 
-    float bz    = max(bezel, 1.0) * 1.45;
-    float u     = clamp(t / bz, 0.0, 1.0);
-    float om    = 1.0 - u;
-    float om4   = om * om * om * om;
-    float slope = min((om * om * om) / pow(max(1.0 - om4, 1e-3), 0.75), 7.0);
-    vec3  n     = normalize(vec3(g * slope, 1.0));
-    vec3  rd    = refract(vec3(0.0, 0.0, -1.0), n, 1.0 / 1.5);
-    vec2  disp  = rd.xy / max(-rd.z, 0.2) * thickness * 1.35;
-
-    vec2  center = R[k].xy + hs;
-    vec2  ps     = vec2(m.x, (m.y - center.y) * (1.0 - magnify * 1.5) + center.y);
-    float rad    = blurPx * mix(0.45, 1.0, smoothstep(0.0, bz, t));
-    vec3  col    = backdrop(ps, disp, dispersion * 0.6, rad);
-
-    float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    col = mix(vec3(l), col, saturation);
-    vec3 tintC = mix(vec3(1.0), vec3(0.09, 0.09, 0.10), dark);
-    col = mix(col, tintC, tintMix);
-    col += mix(0.055, 0.020, dark);
-
-    float ty = clamp((q.y + hs.y) / R[k].w, 0.0, 1.0);
-    col += (1.0 - ty) * mix(0.040, 0.030, dark);
-    float innerK = 1.0 - clamp(flatInner, 0.0, 1.0);
-    col *= 1.0 - 0.12 * exp(-t / (6.0 * scale)) * clamp(g.y, 0.0, 1.0) * innerK;
-    col *= 1.0 - 0.10 * exp(-t / (bz * 0.45)) * innerK;
-
-    vec3  rimCol = mix(vec3(0.96, 0.98, 1.0), clamp(col * 1.5 + 0.12, 0.0, 1.0), rimTint);
-    vec2  Ld     = normalize(vec2(-0.55, -0.83));
-    float facing = dot(g, Ld);
-    float spec   = pow(max(facing, 0.0), 1.6) + 0.55 * pow(max(-facing, 0.0), 2.2);
-    float hair   = exp(-t / (1.1 * scale));
-    float wide   = exp(-t / (5.0 * scale));
-    float edgeHi = (hair * (0.18 + 0.78 * spec) + wide * 0.10 * (0.30 + spec)) * rim * mix(0.85, 1.0, dark);
-    col += edgeHi * rimCol;
-    float mx  = (t - bz * 0.5) / (bz * 0.2 + 1.0);
-    col += exp(-mx * mx) * 0.07 * (0.35 + spec) * rim * rimCol;
-
-    if (ringW > 0.0) {
-        float ring = 1.0 - smoothstep(ringW * 0.5, ringW * 0.5 + scale, t);
-        col = mix(col, rimCol, ring * (0.55 + 0.35 * clamp(facing * 0.5 + 0.5, 0.0, 1.0)));
+    // ── optics ──
+    vec2  q  = c + p * (1.0 - magnify);              // lens: the flat top magnifies toward the centre
+    float depth = thickness * (0.3 + 0.7 * h);       // the glass thins toward the rim: less shift there, no smearing
+    vec2  sG = refractShift(n, IOR, depth);
+    vec3  col;
+    if (disp * depth * sl < 0.15) {
+        col = backdrop(q + sG, blurR);
+    } else {
+        vec2 sR = refractShift(n, IOR - disp * 0.6, depth);
+        vec2 sB = refractShift(n, IOR + disp * 0.6, depth);
+        col = vec3(backdrop(q + sR, blurR).r, backdrop(q + sG, blurR).g, backdrop(q + sB, blurR).b);
     }
 
-    float gn = hash12(gl_FragCoord.xy) + hash12(gl_FragCoord.xy * 1.7 + 17.0) - 1.0;
-    col += gn * grain;
-    col = clamp(col, 0.0, 1.0);
+    // ── material ──
+    float l      = dot(col, LUMA);
+    float chroma = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
+    col = max(mix(vec3(l), col, mix(1.0, sat, 1.0 - chroma * 0.6)), 0.0);   // vibrance: dull colours gain the most
+    // legibility: what surrounds this pixel decides how much tint it needs
+    float around = dot(maxLod > 4.5 ? level(c + p * 0.85, 5.0) : col, LUMA);
+    float need   = mix(0.8 + 0.5 * around, 1.3 - 0.5 * around, 1.0 - dark);
+    vec3  baseC  = mix(vec3(0.985, 0.985, 0.99), vec3(0.065, 0.065, 0.075), dark);
+    col = mix(col, baseC, clamp(tintAmt * need, 0.0, 0.95));
+    col += (1.0 - dark) * 0.025;                     // light glass is a touch milky
 
-    fragColor = vec4(mix(base, col, cov * opacity), 1.0);
+    // ── light ──
+    vec3  L1   = normalize(vec3(-0.45, -0.80, 0.55));  // key light, top left
+    vec3  L2   = normalize(vec3(0.50, 0.75, 0.60));    // fill light, bottom right
+    vec3  V    = vec3(0.0, 0.0, 1.0);
+    float flat1 = pow(normalize(L1 + V).z, 28.0), flat2 = pow(normalize(L2 + V).z, 28.0);
+    float spec = max(pow(max(dot(n, normalize(L1 + V)), 0.0), 28.0) - flat1, 0.0)
+               + 0.45 * max(pow(max(dot(n, normalize(L2 + V)), 0.0), 28.0) - flat2, 0.0);
+    float fres = pow(1.0 - n.z, 4.0);
+    vec3  hiC  = mix(vec3(1.0), clamp(backdrop(q, blurR + 6.0) * 1.6 + 0.15, 0.0, 1.0), rimTint);
+    float face = dot(g, normalize(-L1.xy)) * 0.5 + 0.5;
+    float hair = exp(-t / (0.9 * scale)) * (0.25 + 0.75 * face);
+    col  = mix(col, hiC, clamp(fres * 0.55 * rim, 0.0, 1.0));
+    col += hiC * (spec * 1.6 + hair * 0.45) * rim;
+    col *= 1.0 - (1.0 - flatInner) * 0.10 * (1.0 - h);   // the rounded edge is a little darker than the flat top
+    if (ringW > 0.0)
+        col = mix(col, hiC, (1.0 - smoothstep(ringW, ringW + scale, t)) * (0.45 + 0.4 * face));
+
+    // ── finish ──
+    float nz = hash(gl_FragCoord.xy) + hash(gl_FragCoord.xy + 31.7) - 1.0;
+    col += nz * (grain + 1.0 / 255.0);
+    float cov = clamp(0.5 - sd, 0.0, 1.0);
+    fragColor = vec4(mix(under, clamp(col, 0.0, 1.0), cov * opacity), 1.0);
 }
 )";
 
 struct SGL {
     GLuint prog = 0, vao = 0;
-    GLint  uDbg, uSharp, uBlur, uFb, uFlip, uScale, uCount, uR, uP0, uP1, uP2, uP3;
+    GLint  uDbg, uSharp, uBlur, uMaxLod, uFb, uFlip, uScale, uCount, uR, uP0, uP1, uP2, uP3;
     bool   failed = false;
 } g_gl;
 
@@ -376,6 +409,7 @@ static bool ensureGL() {
     g_gl.uDbg   = glGetUniformLocation(g_gl.prog, "dbg");
     g_gl.uSharp = glGetUniformLocation(g_gl.prog, "sharpTex");
     g_gl.uBlur  = glGetUniformLocation(g_gl.prog, "blurTex");
+    g_gl.uMaxLod = glGetUniformLocation(g_gl.prog, "maxLod");
     g_gl.uFb    = glGetUniformLocation(g_gl.prog, "fbSize");
     g_gl.uFlip  = glGetUniformLocation(g_gl.prog, "flipY");
     g_gl.uScale = glGetUniformLocation(g_gl.prog, "scale");
@@ -394,7 +428,7 @@ static std::unordered_map<std::string, SP<Render::GL::CGLFramebuffer>> g_out;   
 // it (Hyprland's own blur is one global size for everything, far stronger than a glass wants: it made the glass matte).
 struct SMip {
     GLuint tex = 0, fbo = 0, readFbo = 0;
-    int    w = 0, h = 0;
+    int    w = 0, h = 0, levels = 1;
 };
 static std::unordered_map<std::string, SMip> g_mip;
 
@@ -409,7 +443,8 @@ static bool fillMip(SMip& mp, GLuint srcTex, int w, int h, const CBox& area) {
         int levels = 1;
         for (int m = std::max(w, h); m > 1; m >>= 1)
             levels++;
-        levels = std::min(levels, 8);
+        levels    = std::min(levels, 8);
+        mp.levels = levels;
         glGenTextures(1, &mp.tex);
         glBindTexture(GL_TEXTURE_2D, mp.tex);
         glTexStorage2D(GL_TEXTURE_2D, levels, GL_RGBA16F, w, h);
@@ -533,10 +568,13 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex1);
 
     GLuint blurSrc = SHARPFB->getTexture()->m_texID;
+    int    maxLod  = 0;
     if (!glass.empty()) {
         auto& mp = g_mip[M->m_name];
-        if (fillMip(mp, SHARPFB->getTexture()->m_texID, (int)SHARPFB->m_size.x, (int)SHARPFB->m_size.y, need.getExtents()))
+        if (fillMip(mp, SHARPFB->getTexture()->m_texID, (int)SHARPFB->m_size.x, (int)SHARPFB->m_size.y, need.getExtents())) {
             blurSrc = mp.tex;
+            maxLod  = mp.levels - 1;
+        }
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, OUT->getFBID());
@@ -561,6 +599,7 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
     glBindTexture(GL_TEXTURE_2D, blurSrc);
     glUniform1i(g_gl.uSharp, 0);
     glUniform1i(g_gl.uBlur, 1);
+    glUniform1f(g_gl.uMaxLod, (float)maxLod);
     glUniform2f(g_gl.uFb, OUT->m_size.x, OUT->m_size.y);
     glUniform1f(g_gl.uFlip, g_flip);
     glUniform1f(g_gl.uScale, S);

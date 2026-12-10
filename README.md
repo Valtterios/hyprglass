@@ -9,10 +9,14 @@ has to capture or copy anything behind itself.
 
 Each pane gets:
 
-- refraction through a squircle bezel, with chromatic dispersion at the edge
-- its own blur radius (from a mipmapped copy of the frame, independent of Hyprland's global blur setting)
-- saturation, tint, light / dark glass, specular rim, inner shading, border ring, grain
-- opacity, so panes fade with their menus
+- a rounded glass edge (quarter-circle profile) that refracts what is behind it, thinning toward the rim, with
+  per-channel indices of refraction for chromatic dispersion
+- optional lens magnification of the flat top
+- its own blur radius, read from a mipmapped copy of the frame through cubic B-spline taps: smooth at any radius,
+  independent of Hyprland's global blur setting
+- vibrance, and a tint toward light or dark glass that strengthens over bright backdrops so text stays readable
+- two-light highlights on the rounded edge, Fresnel edge reflection, an inner hairline, optional border ring
+- grain and dithering (no banding), anti-aliased edges, opacity so panes fade with their menus
 
 ## How it works
 
@@ -88,4 +92,4 @@ Set `MACSHELL_COMPOSITOR_GLASS=0` in the shell's environment to turn it off.
 
 ## License
 
-MIT. The glass shader is a port of MacShell's `liquidglass.frag` (MIT).
+MIT.
