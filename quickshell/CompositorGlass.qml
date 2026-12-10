@@ -1,5 +1,5 @@
 pragma Singleton
-// Liquid Glass drawn by Hyprland (the hypr-liquidglass plugin) instead of by MacShell.
+// Liquid Glass drawn by Hyprland (the hyprglass plugin) instead of by MacShell.
 //
 // Every glass pane puts a GlassReg in itself. GlassReg reports where the pane is on its layer and how it should look; this
 // singleton gathers them per layer + monitor and sends them to the plugin over Hyprland's socket. The plugin draws the glass
@@ -22,7 +22,7 @@ Singleton {
     // ── plugin present? (checked at start, then every 20 s: the plugin can be loaded / rebuilt after the shell started) ──
     Process {
         id: probe
-        command: ["hyprctl", "liquidglass", "list"]
+        command: ["hyprctl", "hyprglass", "list"]
         running: true
         stdout: StdioCollector {
             onStreamFinished: {
@@ -31,7 +31,7 @@ Singleton {
                 cg.probed = true;
                 if (cg.pluginLoaded && !was) {           // new plugin instance or new shell: start from a clean slate
                     cg.lastSent = ({});
-                    cg.send("liquidglass reset");
+                    cg.send("hyprglass reset");
                     cg.dirty();
                 }
             }
@@ -63,10 +63,10 @@ Singleton {
         const cmds = [];
         for (const k in groups) {
             const s = groups[k].join("|");
-            if (lastSent[k] !== s) { cmds.push("liquidglass set " + k + (s ? " " + s : "")); lastSent[k] = s; }
+            if (lastSent[k] !== s) { cmds.push("hyprglass set " + k + (s ? " " + s : "")); lastSent[k] = s; }
         }
         for (const k in lastSent)
-            if (groups[k] === undefined) { cmds.push("liquidglass clear " + k); delete lastSent[k]; }
+            if (groups[k] === undefined) { cmds.push("hyprglass clear " + k); delete lastSent[k]; }
         for (let j = 0; j < cmds.length; j++) send(cmds[j]);
     }
 

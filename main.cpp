@@ -1,11 +1,11 @@
-// hypr-liquidglass: macOS-style Liquid Glass drawn by Hyprland itself.
+// hyprglass: macOS-style Liquid Glass drawn by Hyprland itself.
 //
 // A shell (MacShell) tells the plugin where its glass is: rounded rectangles inside one of its layer surfaces, with the
 // look of each (refraction, blur, tint, rim ...):
-//     hyprctl liquidglass set <layer namespace> <monitor> 'x,y,w,h,radius,...|x,y,w,h,radius,...'
-//     hyprctl liquidglass clear <layer namespace> <monitor>
-//     hyprctl liquidglass reset                 (forget everything: the shell restarted)
-//     hyprctl liquidglass list
+//     hyprctl hyprglass set <layer namespace> <monitor> 'x,y,w,h,radius,...|x,y,w,h,radius,...'
+//     hyprctl hyprglass clear <layer namespace> <monitor>
+//     hyprctl hyprglass reset                 (forget everything: the shell restarted)
+//     hyprctl hyprglass list
 // (coordinates are logical px inside the layer surface; the full field list is in parseGlass()).
 //
 // The layer needs Hyprland's blur (a layer rule with blur = true). Where Hyprland would put the blurred background behind
@@ -84,7 +84,7 @@ static IPC::Socket1::SResponse onCommand(const IPC::Socket1::SRequest& req) {
     std::vector<std::string> a;
     for (std::string t; ss >> t;)
         a.push_back(t);
-    if (!a.empty() && a[0] == "liquidglass")
+    if (!a.empty() && a[0] == "hyprglass")
         a.erase(a.begin());
     if (a.empty() || a[0] == "list") {
         std::string out;
@@ -131,7 +131,7 @@ static IPC::Socket1::SResponse onCommand(const IPC::Socket1::SRequest& req) {
             g_pHyprRenderer->damageMonitor(M);
         return std::string("ok");
     }
-    return std::string("usage: liquidglass set <namespace> <monitor> x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner,opacity[|...] | clear <namespace> <monitor> | reset | list\n");
+    return std::string("usage: hyprglass set <namespace> <monitor> x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner,opacity[|...] | clear <namespace> <monitor> | reset | list\n");
 }
 
 // glass of a mapped layer on monitor M, in that monitor's pixels (top-left origin)
@@ -341,7 +341,7 @@ static GLuint compile(GLenum type, const char* src) {
     if (!ok) {
         char log[2048] = {};
         glGetShaderInfoLog(s, sizeof(log), nullptr, log);
-        HyprlandAPI::addNotification(PHANDLE, std::format("[liquidglass] shader: {}", log), CHyprColor{1, 0.3, 0.3, 1}, 15000);
+        HyprlandAPI::addNotification(PHANDLE, std::format("[hyprglass] shader: {}", log), CHyprColor{1, 0.3, 0.3, 1}, 15000);
         glDeleteShader(s);
         return 0;
     }
@@ -490,7 +490,7 @@ static SP<Render::IFramebuffer> hkBlurMain(Render::IHyprRenderer* self, Render::
 
     auto& OUT = g_out[M->m_name];
     if (!OUT)
-        OUT = makeShared<Render::GL::CGLFramebuffer>("liquidglass");
+        OUT = makeShared<Render::GL::CGLFramebuffer>("hyprglass");
     if (!OUT->isAllocated() || OUT->m_size != REF->m_size || OUT->m_drmFormat != REF->m_drmFormat)
         OUT->alloc(REF->m_size.x, REF->m_size.y, REF->m_drmFormat);
     OUT->setImageDescription(REF->imageDescription());
@@ -615,17 +615,17 @@ static CFunctionHook* hookByName(const std::string& name, const std::string& mus
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     PHANDLE = handle;
     if (std::string(__hyprland_api_get_hash()) != std::string(__hyprland_api_get_client_hash())) {
-        HyprlandAPI::addNotification(PHANDLE, "[liquidglass] built for another Hyprland version: rebuild it", CHyprColor{1.0, 0.2, 0.2, 1.0}, 8000);
-        throw std::runtime_error("[liquidglass] version mismatch");
+        HyprlandAPI::addNotification(PHANDLE, "[hyprglass] built for another Hyprland version: rebuild it", CHyprColor{1.0, 0.2, 0.2, 1.0}, 8000);
+        throw std::runtime_error("[hyprglass] version mismatch");
     }
 
     g_hkBlur = hookByName("blurMainFramebuffer", "IHyprRenderer::blurMainFramebuffer(", (void*)&hkBlurMain);
     g_hkPass = hookByName("render", "Render::CRenderPass::render(Render::CRenderContext&", (void*)&hkPassRender);
     if (!g_hkBlur || !g_hkPass)
-        HyprlandAPI::addNotification(PHANDLE, "[liquidglass] could not hook the renderer: no glass", CHyprColor{1.0, 0.6, 0.2, 1.0}, 8000);
+        HyprlandAPI::addNotification(PHANDLE, "[hyprglass] could not hook the renderer: no glass", CHyprColor{1.0, 0.6, 0.2, 1.0}, 8000);
 
-    g_cmd = HyprlandAPI::registerHyprCtlCommand(PHANDLE, IPC::Socket1::SCommand{.name = "liquidglass", .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = onCommand});
-    return {"liquidglass", "macOS-style Liquid Glass behind shell surfaces, drawn by Hyprland", "Valtterios", "0.1"};
+    g_cmd = HyprlandAPI::registerHyprCtlCommand(PHANDLE, IPC::Socket1::SCommand{.name = "hyprglass", .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = onCommand});
+    return {"hyprglass", "macOS-style Liquid Glass behind shell surfaces, drawn by Hyprland", "Valtterios", "0.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

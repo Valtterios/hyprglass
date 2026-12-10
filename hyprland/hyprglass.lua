@@ -1,15 +1,15 @@
--- Liquid Glass drawn by Hyprland (plugin ~/.local/src/hypr-liquidglass, built by ~/.config/hypr-macshell/build-plugins.sh).
+-- Liquid Glass drawn by Hyprland (plugin ~/.local/src/hyprglass, built by ~/.config/hypr-macshell/build-plugins.sh).
 -- MacShell reports its glass panes (CompositorGlass.qml / GlassReg.qml); the plugin draws them from the real frame, so the
 -- glass is instant, always in step with what is behind it, and MacShell builds no backdrops of its own.
 -- Without the plugin (not built yet, or it failed) MacShell keeps drawing its own glass: nothing to do here.
 do
-    local so = os.getenv("HOME") .. "/.local/lib/hyprland/hypr-liquidglass.so"
+    local so = os.getenv("HOME") .. "/.local/lib/hyprland/hyprglass.so"
     local f = io.open(so, "r")
     if f then
         f:close()
         local ok = pcall(hl.plugin.load, so)
         if not ok then
-            hl.exec_cmd("notify-send 'liquidglass' 'Could not load the Liquid Glass plugin (rebuild it: build-plugins.sh)'")
+            hl.exec_cmd("notify-send 'hyprglass' 'Could not load the Liquid Glass plugin (rebuild it: build-plugins.sh)'")
         end
     end
 end

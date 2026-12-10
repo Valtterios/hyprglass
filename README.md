@@ -1,4 +1,4 @@
-# hypr-liquidglass
+# hyprglass
 
 macOS-style Liquid Glass for Hyprland shells, drawn by Hyprland itself.
 
@@ -36,15 +36,15 @@ Needs the Hyprland headers (`pkg-config hyprland`) and GLES 3.
 
 ```sh
 make
-cp hypr-liquidglass.so ~/.local/lib/hyprland/
+cp hyprglass.so ~/.local/lib/hyprland/
 ```
 
 Rebuild after every Hyprland update.
 
 ## Hyprland config
 
-`hyprland/liquidglass.lua` loads the plugin and adds the layer rules. Add your shell's layer namespaces to its list and
-`require("liquidglass")` it from `hyprland.lua`.
+`hyprland/hyprglass.lua` loads the plugin and adds the layer rules. Add your shell's layer namespaces to its list and
+`require("hyprglass")` it from `hyprland.lua`.
 
 Note: `hyprctl plugin load` and `hyprctl reload` drop layer rules that were added with `hyprctl eval`.
 
@@ -53,11 +53,11 @@ Note: `hyprctl plugin load` and `hyprctl reload` drop layer rules that were adde
 Coordinates are logical px inside the layer surface.
 
 ```
-hyprctl liquidglass set <namespace> <monitor> 'x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner,opacity|...'
-hyprctl liquidglass clear <namespace> <monitor>
-hyprctl liquidglass reset        # forget everything (the shell restarted)
-hyprctl liquidglass list
-hyprctl liquidglass debug 0|1    # red = glass, blue = pass-through
+hyprctl hyprglass set <namespace> <monitor> 'x,y,w,h,radius,bezel,thickness,dispersion,blur,tint,saturation,dark,rim,grain,magnify,rimTint,ringW,flatInner,opacity|...'
+hyprctl hyprglass clear <namespace> <monitor>
+hyprctl hyprglass reset        # forget everything (the shell restarted)
+hyprctl hyprglass list
+hyprctl hyprglass debug 0|1    # red = glass, blue = pass-through
 ```
 
 Up to 24 panes per layer. Panes are separated by `|`, so several `set` commands fit in one `[[BATCH]]`.
